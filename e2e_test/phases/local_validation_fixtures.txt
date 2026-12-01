@@ -2100,3 +2100,52 @@ FastRG[INFO][2026-10-30 15:41:05]: src/etcd_integration.c:595> Removing 1 CCBs (
 # expect-status: 1
 ---
 0      0      192.168.10.212:2378                  192.168.10.211:45344
+==== fixture: hsi_teardown_count_both
+# args: 2 1
+# expect-output: 2
+# expect-status: 0
+---
+FastRG[DBG][2026-11-02 09:04:31]: src/pppd/codec.c:1755> pppd> Session id [1] User 2 PPPoE session closed successfully.
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 1 HSI module is terminated.
+FastRG[INFO][2026-11-02 09:04:31]: src/etcd_integration.c:904> Reconcile: HSI user 1 already matches local state, reconciling PPPoE only
+==== fixture: hsi_teardown_count_one_user
+# args: 2 1
+# expect-output: 1
+# expect-status: 1
+---
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+FastRG[DBG][2026-11-02 09:04:31]: src/pppd/fsm.c:929> pppd> Session id [2] LCP layer is down
+==== fixture: hsi_teardown_count_same_user_twice
+# args: 2 1
+# expect-output: 1
+# expect-status: 1
+---
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+FastRG[INFO][2026-11-02 09:05:03]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+==== fixture: hsi_teardown_count_other_user
+# args: 2 1
+# expect-output: 1
+# expect-status: 1
+---
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 11 HSI module is terminated.
+==== fixture: hsi_teardown_count_empty
+# args: 2 1
+# expect-output: 0
+# expect-status: 1
+---
+==== fixture: hsi_teardown_count_spawned_only
+# args: 2 1
+# expect-output: 1
+# expect-status: 1
+---
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+FastRG[INFO][2026-11-02 09:04:32]: src/pppd/fsm.c:843> pppd> Session id [20] User 1 HSI module is spawned.
+==== fixture: hsi_teardown_count_no_users
+# args:
+# expect-output: 0
+# expect-status: 1
+---
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 2 HSI module is terminated.
+FastRG[INFO][2026-11-02 09:04:31]: src/pppd/pppd.c:992> pppd> Session id [0] User 1 HSI module is terminated.
