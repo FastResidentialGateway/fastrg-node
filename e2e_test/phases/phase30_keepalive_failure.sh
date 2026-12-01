@@ -11,6 +11,8 @@ _P30_BRAS_LOG_PATH="/var/log/dpdk-bras.log"
 _P30_BRAS_NEEDS_DEFAULT_RESTORE=0
 _P30_BRAS_SSH_PID=""
 _P30_LAST_WAIT_SECONDS=0
+_P30_LAST_EVENT_COUNT=0
+_P30_LAST_TEARDOWN_COUNT=0
 
 _p30_start_bras() {
     local _mode_arg="${1:-}" _i
@@ -119,6 +121,30 @@ _p30_new_bras_log() {
         2>/dev/null || true
 }
 
+# How many of USER... a node log window shows torn down, each counted once.
+# Succeeds when every user is.
+e2e_hsi_teardown_count() {
+    local _body="${1-}" _uid _count=0
+
+    shift
+    for _uid in "$@"; do
+        if grep -qaF "User ${_uid} HSI module is terminated." <<< "$_body"; then
+            _count=$(( _count + 1 ))
+        fi
+    done
+    printf '%d' "$_count"
+    [[ $# -gt 0 && $_count -ge $# ]]
+}
+
+local_validation_register hsi_teardown_count e2e_hsi_teardown_count \
+    hsi_teardown_count_both \
+    hsi_teardown_count_one_user \
+    hsi_teardown_count_same_user_twice \
+    hsi_teardown_count_other_user \
+    hsi_teardown_count_empty \
+    hsi_teardown_count_spawned_only \
+    hsi_teardown_count_no_users
+
 _p30_wait_all_data() {
     local _timeout="$1" _started=$SECONDS _uid _phase _all_data
 
@@ -139,13 +165,8 @@ _p30_wait_all_data() {
 }
 
 _p30_wait_terminate_event() {
-    local _bras_baseline="$1" _timeout="$2" _started=$SECONDS
-    local _idx _uid _phase _bras_log="" _ack_count=0 _all_left
-    local -a _seen_left=()
-
-    for _idx in "${!SUB_IDS[@]}"; do
-        _seen_left[$_idx]=0
-    done
+    local _bras_baseline="$1" _node_baseline="$2" _timeout="$3" _started=$SECONDS
+    local _bras_log="" _ack_count=0 _down=0
 
     while (( SECONDS - _started <= _timeout )); do
         _bras_log=$(_p30_new_bras_log "${_bras_baseline}" || true)
@@ -154,16 +175,12 @@ _p30_wait_terminate_event() {
             sed -n 's/.*Terminate-Ack received for session \([0-9][0-9]*\).*/\1/p' | \
             sort -u | wc -l | tr -d '[:space:]' || true)
         [[ "$_ack_count" =~ ^[0-9]+$ ]] || _ack_count=0
+        _down=$(e2e_hsi_teardown_count "$(_p30_new_node_log "${_node_baseline}" || true)" \
+            "${SUB_IDS[@]}" || true)
 
-        _all_left=1
-        for _idx in "${!SUB_IDS[@]}"; do
-            _uid="${SUB_IDS[$_idx]}"
-            _phase=$(_p30_user_phase "${_uid}" || true)
-            [[ "$_phase" != "Data phase" ]] && _seen_left[$_idx]=1
-            [[ ${_seen_left[$_idx]} -eq 1 ]] || _all_left=0
-        done
-
-        if [[ $_all_left -eq 1 && $_ack_count -ge ${#SUB_IDS[@]} ]]; then
+        _P30_LAST_EVENT_COUNT=$_ack_count
+        _P30_LAST_TEARDOWN_COUNT=$_down
+        if [[ $_ack_count -ge ${#SUB_IDS[@]} && $_down -ge ${#SUB_IDS[@]} ]]; then
             _P30_LAST_WAIT_SECONDS=$(( SECONDS - _started ))
             return 0
         fi
@@ -175,28 +192,18 @@ _p30_wait_terminate_event() {
 
 _p30_wait_padt_event() {
     local _node_baseline="$1" _timeout="$2" _started=$SECONDS
-    local _idx _uid _phase _node_log="" _padt_count=0 _all_left
-    local -a _seen_left=()
-
-    for _idx in "${!SUB_IDS[@]}"; do
-        _seen_left[$_idx]=0
-    done
+    local _node_log="" _padt_count=0 _down=0
 
     while (( SECONDS - _started <= _timeout )); do
         _node_log=$(_p30_new_node_log "${_node_baseline}" || true)
         _padt_count=$(printf '%s\n' "$_node_log" | \
             grep -cF "connection disconnected." || true)
         [[ "$_padt_count" =~ ^[0-9]+$ ]] || _padt_count=0
+        _down=$(e2e_hsi_teardown_count "$_node_log" "${SUB_IDS[@]}" || true)
 
-        _all_left=1
-        for _idx in "${!SUB_IDS[@]}"; do
-            _uid="${SUB_IDS[$_idx]}"
-            _phase=$(_p30_user_phase "${_uid}" || true)
-            [[ "$_phase" != "Data phase" ]] && _seen_left[$_idx]=1
-            [[ ${_seen_left[$_idx]} -eq 1 ]] || _all_left=0
-        done
-
-        if [[ $_all_left -eq 1 && $_padt_count -ge ${#SUB_IDS[@]} ]]; then
+        _P30_LAST_EVENT_COUNT=$_padt_count
+        _P30_LAST_TEARDOWN_COUNT=$_down
+        if [[ $_padt_count -ge ${#SUB_IDS[@]} && $_down -ge ${#SUB_IDS[@]} ]]; then
             _P30_LAST_WAIT_SECONDS=$(( SECONDS - _started ))
             return 0
         fi
@@ -208,30 +215,22 @@ _p30_wait_padt_event() {
 
 _p30_wait_keepalive_failure() {
     local _node_baseline="$1" _timeout="$2" _started=$SECONDS
-    local _idx _uid _phase _node_log="" _all_seen
-    local -a _seen_log=() _seen_left=()
-
-    for _idx in "${!SUB_IDS[@]}"; do
-        _seen_log[$_idx]=0
-        _seen_left[$_idx]=0
-    done
+    local _uid _node_log="" _warned=0 _down=0
 
     while (( SECONDS - _started <= _timeout )); do
         _node_log=$(_p30_new_node_log "${_node_baseline}" || true)
-        _all_seen=1
-        for _idx in "${!SUB_IDS[@]}"; do
-            _uid="${SUB_IDS[$_idx]}"
+        _warned=0
+        for _uid in "${SUB_IDS[@]}"; do
             if printf '%s\n' "$_node_log" | \
                     grep -qF "User ${_uid} LCP keepalive: peer unresponsive for 3 echo-requests, tearing down session."; then
-                _seen_log[$_idx]=1
-            fi
-            _phase=$(_p30_user_phase "${_uid}" || true)
-            [[ "$_phase" != "Data phase" ]] && _seen_left[$_idx]=1
-            if [[ ${_seen_log[$_idx]} -ne 1 || ${_seen_left[$_idx]} -ne 1 ]]; then
-                _all_seen=0
+                _warned=$(( _warned + 1 ))
             fi
         done
-        if [[ $_all_seen -eq 1 ]]; then
+        _down=$(e2e_hsi_teardown_count "$_node_log" "${SUB_IDS[@]}" || true)
+
+        _P30_LAST_EVENT_COUNT=$_warned
+        _P30_LAST_TEARDOWN_COUNT=$_down
+        if [[ $_warned -ge ${#SUB_IDS[@]} && $_down -ge ${#SUB_IDS[@]} ]]; then
             _P30_LAST_WAIT_SECONDS=$(( SECONDS - _started ))
             return 0
         fi
@@ -298,12 +297,13 @@ phase30_keepalive_failure() {
     fi
 
     _bras_log_baseline=$(_p30_bras_log_line_count)
+    _node_log_baseline=$(_p30_node_log_line_count)
     if ! ssh_bras "pkill -USR1 -x dpdk-bras" >/dev/null 2>&1; then
         _step119_ok=0
         _issue119="failed to deliver SIGUSR1 to dpdk-bras"
-    elif ! _p30_wait_terminate_event "$_bras_log_baseline" 30; then
+    elif ! _p30_wait_terminate_event "$_bras_log_baseline" "$_node_log_baseline" 30; then
         _step119_ok=0
-        _issue119="Terminate-Ack or subscriber teardown not observed within 30s"
+        _issue119="within 30s: BRAS Terminate-Acks=${_P30_LAST_EVENT_COUNT}/${#SUB_IDS[@]}, node teardowns=${_P30_LAST_TEARDOWN_COUNT}/${#SUB_IDS[@]}"
     else
         _event_seconds=$_P30_LAST_WAIT_SECONDS
     fi
@@ -338,7 +338,7 @@ phase30_keepalive_failure() {
     elif [[ $_step120_ok -eq 1 ]] && \
          ! _p30_wait_padt_event "$_node_log_baseline" 30; then
         _step120_ok=0
-        _issue120="PADT disconnect logs or subscriber teardown not observed within 30s"
+        _issue120="within 30s: PADT disconnect logs=${_P30_LAST_EVENT_COUNT}/${#SUB_IDS[@]}, node teardowns=${_P30_LAST_TEARDOWN_COUNT}/${#SUB_IDS[@]}"
     elif [[ $_step120_ok -eq 1 ]]; then
         _event_seconds=$_P30_LAST_WAIT_SECONDS
     fi
@@ -371,13 +371,13 @@ phase30_keepalive_failure() {
             _event_seconds=$_P30_LAST_WAIT_SECONDS
         else
             _step121_ok=0
-            _issue121="keepalive teardown log or subscriber departure not observed within 180s"
+            _issue121="within 180s: keepalive teardown logs=${_P30_LAST_EVENT_COUNT}/${#SUB_IDS[@]}, node teardowns=${_P30_LAST_TEARDOWN_COUNT}/${#SUB_IDS[@]}"
         fi
     fi
 
     if [[ $_step121_ok -eq 1 ]]; then
         pass "Step 124: detect LCP keepalive failure" \
-            "users ${SUB_IDS[*]} logged 3 missed echo-requests and left Data phase in ${_event_seconds}s"
+            "users ${SUB_IDS[*]} logged 3 missed echo-requests and were torn down in ${_event_seconds}s"
     else
         fail "Step 124: detect LCP keepalive failure" "$_issue121"
     fi
