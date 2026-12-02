@@ -289,7 +289,8 @@ static int write_all(int fd, const char *buf, size_t len)
 {
     size_t off = 0;
     while (off < len) {
-        ssize_t n = write(fd, buf + off, len - off);
+        /* Peer may hang up mid-response; without MSG_NOSIGNAL, SIGPIPE ends the process. */
+        ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR)
                 continue;

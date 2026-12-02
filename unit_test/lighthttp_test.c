@@ -2,6 +2,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
@@ -291,6 +293,135 @@ static void test_init_failure_errno(void)
         "ret=%d errno=%d", ret, host_errno);
 }
 
+/* ---- serve loop with clients that hang up early ---- */
+#define SERVE_BODY_LEN (256 * 1024)
+
+static int big_body_handler(lighthttp_buf_t *o, const char **ct, void *ctx)
+{
+    (void)ct;
+    (void)ctx;
+    char chunk[1024];
+    memset(chunk, 'x', sizeof(chunk));
+    for (size_t done = 0; done < SERVE_BODY_LEN; done += sizeof(chunk))
+        lighthttp_buf_append(o, chunk, sizeof(chunk));
+    return 200;
+}
+
+static void *serve_thread(void *arg)
+{
+    lighthttp_serve((lighthttp_server_t *)arg);
+    return NULL;
+}
+
+static int connect_loopback(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0)
+        return -1;
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static void test_lighthttp_serve(void)
+{
+    printf("\nTesting lighthttp_serve with clients that hang up early:\n");
+
+    /* Default SIGPIPE action, so a write to a closed peer ends the test run. */
+    struct sigaction dfl_act;
+    struct sigaction saved_act;
+    memset(&dfl_act, 0, sizeof(dfl_act));
+    dfl_act.sa_handler = SIG_DFL;
+    sigemptyset(&dfl_act.sa_mask);
+    sigaction(SIGPIPE, &dfl_act, &saved_act);
+
+    int port = find_available_port();
+    lighthttp_server_t s;
+    char addr[64];
+    snprintf(addr, sizeof(addr), "127.0.0.1:%d", port);
+
+    int ret = port > 0 ? lighthttp_init(&s, addr) : -1;
+    TEST_ASSERT(ret == 0, "server initializes before serve", "ret=%d port=%d", ret, port);
+    if (ret != 0) {
+        sigaction(SIGPIPE, &saved_act, NULL);
+        return;
+    }
+    ret = lighthttp_add_route(&s, "GET", "/big", big_body_handler, NULL);
+    TEST_ASSERT(ret == 0, "add /big route", "ret=%d", ret);
+
+    pthread_t serve_tid;
+    int create_ret = pthread_create(&serve_tid, NULL, serve_thread, &s);
+    TEST_ASSERT(create_ret == 0, "start serve thread", "ret=%d", create_ret);
+    if (create_ret != 0) {
+        lighthttp_stop(&s);
+        sigaction(SIGPIPE, &saved_act, NULL);
+        return;
+    }
+
+    static const char req[] = "GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    const ssize_t req_len = (ssize_t)(sizeof(req) - 1);
+
+    /* Each client closes before reading, so the server writes to a closed peer. */
+    int hung_up = 0;
+    for (int i = 0; i < 20; i++) {
+        int fd = connect_loopback(port);
+        if (fd < 0)
+            continue;
+        if (write(fd, req, (size_t)req_len) == req_len)
+            hung_up++;
+        close(fd);
+    }
+    TEST_ASSERT(hung_up == 20, "20 clients send a request and close without reading",
+        "sent=%d", hung_up);
+
+    int fd = connect_loopback(port);
+    struct timeval rcv_timeout = { .tv_sec = 5, .tv_usec = 0 };
+    size_t cap = SERVE_BODY_LEN + 4096;
+    char *resp = malloc(cap);
+    size_t got = 0;
+    int eof = 0;
+    if (fd >= 0 && resp != NULL &&
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout, sizeof(rcv_timeout)) == 0 &&
+        write(fd, req, (size_t)req_len) == req_len) {
+        for (;;) {
+            ssize_t n = read(fd, resp + got, cap - 1 - got);
+            if (n <= 0) {
+                eof = (n == 0);
+                break;
+            }
+            got += (size_t)n;
+        }
+    }
+    if (resp != NULL)
+        resp[got] = '\0';
+
+    const char *hdr_end = resp ? strstr(resp, "\r\n\r\n") : NULL;
+    size_t body_len = hdr_end ? got - (size_t)(hdr_end + 4 - resp) : 0;
+    TEST_ASSERT(got >= 12 && strncmp(resp, "HTTP/1.1 200", 12) == 0,
+        "full request after hang-ups gets status 200", "fd=%d got=%zu", fd, got);
+    TEST_ASSERT(eof && body_len == SERVE_BODY_LEN,
+        "full request after hang-ups gets the whole body", "eof=%d body_len=%zu want=%d",
+        eof, body_len, SERVE_BODY_LEN);
+
+    free(resp);
+    if (fd >= 0)
+        close(fd);
+
+    lighthttp_stop(&s);
+    int join_ret = pthread_join(serve_tid, NULL);
+    TEST_ASSERT(join_ret == 0, "serve thread exits after stop", "ret=%d", join_ret);
+
+    sigaction(SIGPIPE, &saved_act, NULL);
+}
+
 void test_lighthttp(FastRG_t *fastrg_ccb, U32 *total_tests, U32 *total_pass)
 {
     (void)fastrg_ccb;
@@ -307,6 +438,7 @@ void test_lighthttp(FastRG_t *fastrg_ccb, U32 *total_tests, U32 *total_pass)
     test_match();
     test_stop();
     test_init_failure_errno();
+    test_lighthttp_serve();
 
     printf("\n");
     printf("╔════════════════════════════════════════════════════════════╗\n");
