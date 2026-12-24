@@ -181,6 +181,24 @@ static void test_parse_user_id_contract(void)
     TEST_ASSERT(parse_user_id("3", 2) == -1, "user above bound is rejected", "");
     TEST_ASSERT(parse_user_id("0", 2) == -1, "user zero is rejected", "");
     TEST_ASSERT(parse_user_id("x", 2) == -1, "non-numeric user is rejected", "");
+    TEST_ASSERT(parse_user_id("01", 2) == -1, "a leading zero is rejected", "");
+    TEST_ASSERT(parse_user_id("+1", 2) == -1, "a plus sign is rejected", "");
+    TEST_ASSERT(parse_user_id(" 1", 2) == -1, "leading whitespace is rejected", "");
+    TEST_ASSERT(parse_user_id("1 ", 2) == -1, "trailing whitespace is rejected", "");
+    TEST_ASSERT(parse_user_id("1abc", 2) == -1, "trailing letters are rejected", "");
+    TEST_ASSERT(parse_user_id("-1", 2) == -1, "a minus sign is rejected", "");
+    TEST_ASSERT(parse_user_id("", 2) == -1, "an empty string is rejected", "");
+    TEST_ASSERT(parse_user_id(NULL, 2) == -1, "a NULL string is rejected", "");
+    TEST_ASSERT(parse_user_id("00", 2) == -1, "a double zero is rejected", "");
+    TEST_ASSERT(parse_user_id("4294967297", 2) == -1, "a value that wraps past 32 bits is rejected", "");
+    TEST_ASSERT(parse_user_id("99999999999999999999", 2) == -1, "a 20-digit value is rejected", "");
+    char long_id[65];
+    memset(long_id, '1', 64);
+    long_id[64] = '\0';
+    TEST_ASSERT(parse_user_id(long_id, 2) == -1, "a 64-digit value is rejected", "");
+    TEST_ASSERT(parse_user_id("2000", 2000) == 1999, "user 2000 maps to ccb 1999", "");
+    TEST_ASSERT(parse_user_id("10", 10) == 9, "a two-digit user maps to its ccb", "");
+    TEST_ASSERT(parse_user_id("1", -1) == -1, "a negative bound is rejected", "");
 }
 
 static void test_reconcile_sweep(void)
@@ -339,6 +357,34 @@ static void test_etcd_event_dispatch(void)
         apply_report_success, apply_report_err_code);
 
     free_sweep_fixture(fastrg_ccb);
+
+    /* Live events whose user id is not canonical decimal never reach user 1. */
+    fastrg_ccb = make_revision_fixture();
+    table = &DHCPD_GET_CCB(fastrg_ccb, 0)->dns_state.static_table;
+
+    ev = make_dns_set_event("01", FALSE, 100, "z.example", "192.0.2.9");
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_lookup(table, "z.example") == NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 0,
+        "a live DNS set for user id '01' is not applied", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0]);
+
+    set_sweep_user(fastrg_ccb, 0, 100, FALSE);
+    apply_report_count = 0;
+    ev = make_hsi_event("01", FALSE);
+    ev->action = HSI_ACTION_DELETE;
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(rte_atomic16_read(&PPPD_GET_CCB(fastrg_ccb, 0)->vlan_id) == 100 &&
+        apply_report_count == 1 && apply_report_success == FALSE &&
+        strcmp(apply_report_err_code, "apply_failed") == 0,
+        "a live HSI delete for user id '01' is rejected and reported as apply_failed",
+        "got vlan %d, %d report(s), success=%d, err_code='%s'",
+        rte_atomic16_read(&PPPD_GET_CCB(fastrg_ccb, 0)->vlan_id), apply_report_count,
+        apply_report_success, apply_report_err_code);
+
+    free_revision_fixture(fastrg_ccb);
 }
 
 static void test_is_hsi_etcd_revision_newest(void)
@@ -418,6 +464,11 @@ static void test_etcd_build_present_ccb_ids(void)
     TEST_ASSERT(etcd_build_present_ccb_ids(NULL, ids, 6, present) == 0,
         "a NULL context gives an empty present list", "");
 
+    const char *mixed_ids[] = {"01", "2"};
+    count = etcd_build_present_ccb_ids(fastrg_ccb, mixed_ids, 2, present);
+    TEST_ASSERT(count == 1 && present[0] == 1,
+        "a non-canonical id is left out of the present list", "got %d entries", count);
+
     free(fastrg_ccb);
 }
 
@@ -451,6 +502,13 @@ static void test_etcd_plan_dns_reconcile(void)
     etcd_plan_dns_reconcile(ids, parsed, 4, 0, actions, clear);
     TEST_ASSERT(actions[0] == ETCD_DNS_KEY_SKIP && clear[0] == 0x5a,
         "a zero count snapshot sends and clears nothing", "");
+
+    const char *non_canonical_ids[] = {"01"};
+    const BOOL non_canonical_parsed[] = {TRUE};
+    memset(clear, 0x5a, sizeof(clear));
+    etcd_plan_dns_reconcile(non_canonical_ids, non_canonical_parsed, 1, 2, actions, clear);
+    TEST_ASSERT(actions[0] == ETCD_DNS_KEY_SKIP && clear[0] == TRUE,
+        "a non-canonical key is skipped and its user cleared", "");
 }
 
 static void test_etcd_is_reconcile_hsi_outside_count(void)
@@ -484,6 +542,37 @@ static void test_etcd_is_reconcile_hsi_outside_count(void)
     free(fastrg_ccb);
 }
 
+static void test_dns_record_changed_callback(void)
+{
+    FastRG_t *fastrg_ccb = make_revision_fixture();
+    dns_static_table_t *table = &DHCPD_GET_CCB(fastrg_ccb, 0)->dns_state.static_table;
+    const char *bad_ids[] = {"01", "+1", " 1", "1abc"};
+    dns_record_config_t record;
+    char name[64];
+
+    memset(&record, 0, sizeof(record));
+    strncpy(record.domain, "a.example", sizeof(record.domain) - 1);
+    strncpy(record.ip, "192.0.2.1", sizeof(record.ip) - 1);
+    record.ttl = 60;
+
+    for(int i=0; i<4; i++) {
+        dns_static_cleanup(table);
+        STATUS ret = dns_record_changed_callback("node", bad_ids[i], &record,
+            HSI_ACTION_UPDATE, 100, fastrg_ccb);
+        snprintf(name, sizeof(name), "the DNS record callback rejects user id '%s'", bad_ids[i]);
+        TEST_ASSERT(ret == ERROR && dns_static_lookup(table, "a.example") == NULL, name,
+            "got ret %d", ret);
+    }
+
+    dns_static_cleanup(table);
+    STATUS ret = dns_record_changed_callback("node", "1", &record, HSI_ACTION_UPDATE, 100,
+        fastrg_ccb);
+    TEST_ASSERT(ret == SUCCESS && dns_static_lookup(table, "a.example") != NULL,
+        "the DNS record callback applies a record for user 1", "got ret %d", ret);
+
+    free_revision_fixture(fastrg_ccb);
+}
+
 void test_etcd_integration(FastRG_t *fastrg_ccb, U32 *total_tests, U32 *total_pass)
 {
     (void)fastrg_ccb;
@@ -498,6 +587,7 @@ void test_etcd_integration(FastRG_t *fastrg_ccb, U32 *total_tests, U32 *total_pa
     test_etcd_build_present_ccb_ids();
     test_etcd_plan_dns_reconcile();
     test_etcd_is_reconcile_hsi_outside_count();
+    test_dns_record_changed_callback();
 
     *total_tests += test_count;
     *total_pass += pass_count;

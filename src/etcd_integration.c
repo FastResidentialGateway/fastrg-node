@@ -110,22 +110,19 @@ void etcd_integration_cleanup(FastRG_t *fastrg_ccb)
 
 int parse_user_id(const char *user_id_str, int max_count)
 {
-    if (!user_id_str || user_id_str[0] == '\0')
+    if (!user_id_str || max_count <= 0 || user_id_str[0] < '1' || user_id_str[0] > '9')
         return -1;
 
-    char *endptr;
-    long val = strtol(user_id_str, &endptr, 10);
-
-    // Check conversion error
-    if (endptr == user_id_str || *endptr != '\0')
+    size_t len = strspn(user_id_str, "0123456789");
+    if (user_id_str[len] != '\0' || len > 10)
         return -1;
 
-    // Convert to 0-based index and validate range
-    int ccb_id = (int)val - 1;
-    if (ccb_id < 0 || ccb_id >= max_count)
+    /* Ten digits at most, so the value cannot overflow 64 bits. */
+    unsigned long long val = strtoull(user_id_str, NULL, 10);
+    if (val > (unsigned long long)max_count)
         return -1;
 
-    return ccb_id;
+    return (int)val - 1;
 }
 
 BOOL hsi_config_matches_local(const char *user_id,
@@ -670,7 +667,7 @@ STATUS dns_record_changed_callback(const char *node_id, const char *user_id,
         return ERROR;
     }
 
-    int ccb_id = atoi(user_id) - 1;
+    int ccb_id = parse_user_id(user_id, fastrg_ccb->user_count);
     if (!is_valid_ccb_id(fastrg_ccb, ccb_id)) {
         FastRG_LOG(WARN, fastrg_ccb->fp, NULL, NULL,
             "DNS record callback: invalid ccb_id %d for user %s", ccb_id, user_id);
