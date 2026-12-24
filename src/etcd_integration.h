@@ -251,14 +251,13 @@ STATUS etcd_integration_republish_config_status(FastRG_t *fastrg_ccb, U32 *out_e
  * @fn parse_user_id
  *
  * @brief
- *      Parse a user_id string ("1".."N") into a 0-based CCB id.
+ *      Parse a canonical decimal user_id string ("1".."N") into a 0-based CCB id.
  * @param user_id_str
  *      User identifier string (1-based)
  * @param max_count
  *      Exclusive upper bound for the resulting ccb_id
  * @return
- *      0-based ccb_id in [0, max_count), or -1 if the string is not a
- *      valid user id or the id is out of range
+ *      0-based ccb_id in [0, max_count), or -1 for a non-canonical or out-of-range id
  */
 int parse_user_id(const char *user_id_str, int max_count);
 
