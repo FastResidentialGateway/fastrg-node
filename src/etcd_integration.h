@@ -264,7 +264,7 @@ int parse_user_id(const char *user_id_str, int max_count);
 /* What a DNS reconcile pass does with one etcd DNS key. */
 typedef enum {
     ETCD_DNS_KEY_SKIP = 0,  /* not a user below the count snapshot */
-    ETCD_DNS_KEY_SET,       /* send the key's records as the user's whole set */
+    ETCD_DNS_KEY_SET,       /* apply the key's records as the user's whole set */
     ETCD_DNS_KEY_KEEP       /* unreadable value: leave the user's records as they are */
 } etcd_dns_key_action_t;
 
@@ -289,7 +289,7 @@ int etcd_build_present_ccb_ids(const FastRG_t *fastrg_ccb, const char *const *us
 /**
  * @fn etcd_plan_dns_reconcile
  *
- * @brief Decide which DNS keys a reconcile pass sends and which users it clears
+ * @brief Decide which DNS keys a reconcile pass applies and which users it clears
  * @param user_ids
  *      user id string of each etcd DNS key
  * @param parsed

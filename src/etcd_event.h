@@ -72,8 +72,18 @@ typedef enum {
     ETCD_EVENT_HSI = 1,        /* HSI config create/update/delete         */
     ETCD_EVENT_USER_COUNT,     /* subscriber-count change                 */
     ETCD_EVENT_DNS_SET,        /* one user's complete DNS static record set */
-    ETCD_EVENT_HSI_SWEEP       /* reconcile: keep ccb_ids present in etcd */
+    ETCD_EVENT_HSI_SWEEP,      /* reconcile: keep ccb_ids present in etcd */
+    ETCD_EVENT_DNS_SWEEP       /* reconcile: every DNS key etcd holds     */
 } etcd_event_kind_t;
+
+/* One etcd DNS key carried by a DNS reconcile sweep. */
+typedef struct {
+    char user_id[64];
+    BOOL parsed;                  /* FALSE: unreadable value, keep the user's records */
+    S64 revision;                 /* key ModRevision */
+    dns_record_config_t *records; /* heap-owned, NULL when !parsed or empty */
+    int count;
+} etcd_dns_sweep_key_t;
 
 typedef struct etcd_event {
     etcd_event_kind_t  kind;
@@ -102,6 +112,11 @@ typedef struct etcd_event {
             int  count;
             S64 reconcile_revision;     /* etcd store revision the reconcile pass read the present list at */
         } sweep;
+        struct {
+            etcd_dns_sweep_key_t *keys; /* heap-owned: every DNS key etcd holds */
+            int key_count;
+            S64 reconcile_revision;     /* etcd store revision the reconcile pass listed the keys at */
+        } dns_sweep;
     } event_data;
 } etcd_event_t;
 
@@ -115,6 +130,10 @@ static inline void etcd_event_free(etcd_event_t *ev) {
         free(ev->event_data.dns_set.records);
     } else if (ev->kind == ETCD_EVENT_HSI_SWEEP) {
         free(ev->event_data.sweep.present_ccb_ids);
+    } else if (ev->kind == ETCD_EVENT_DNS_SWEEP && ev->event_data.dns_sweep.keys != NULL) {
+        for(int i=0; i<ev->event_data.dns_sweep.key_count; i++)
+            free(ev->event_data.dns_sweep.keys[i].records);
+        free(ev->event_data.dns_sweep.keys);
     }
     free(ev);
 }

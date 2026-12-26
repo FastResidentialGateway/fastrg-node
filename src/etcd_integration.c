@@ -764,6 +764,87 @@ void etcd_plan_dns_reconcile(const char *const *user_ids, const BOOL *parsed, in
     }
 }
 
+/* Apply one user's DNS record set; returns SUCCESS only when it took effect. */
+static STATUS etcd_apply_dns_set(FastRG_t *fastrg_ccb, int ccb_id,
+    const dns_record_config_t *records, int count, S64 revision, BOOL from_reconcile)
+{
+    S64 last_revision = etcd_get_dns_subscriber_last_revision(fastrg_ccb, ccb_id);
+
+    /* Live events always apply; a reconcile older than the applied set is stale. */
+    if (from_reconcile == TRUE && revision < last_revision) {
+        FastRG_LOG(INFO, fastrg_ccb->fp, NULL, NULL,
+            "Reconcile: DNS user %d revision %" PRId64 " is older than the applied "
+            "%" PRId64 ", skipping stale reconcile", ccb_id + 1, revision, last_revision);
+        return ERROR;
+    }
+    if (apply_dns_record_set(fastrg_ccb, ccb_id, records, count) != SUCCESS)
+        return ERROR;
+    etcd_set_dns_subscriber_last_revision(fastrg_ccb, ccb_id, revision);
+    return SUCCESS;
+}
+
+/* Make each user's DNS records match etcd; runs on the control-plane loop. */
+static void etcd_reconcile_dns_sweep(FastRG_t *fastrg_ccb, const etcd_dns_sweep_key_t *keys,
+    int key_count, S64 reconcile_revision)
+{
+    int user_count = fastrg_ccb->user_count;
+    const char **user_ids = NULL;
+    BOOL *parsed = NULL;
+    etcd_dns_key_action_t *actions = NULL;
+    BOOL *clear = NULL;
+    int applied = 0, cleared = 0;
+
+    if (key_count > 0) {
+        user_ids = fastrg_calloc(const char *, key_count, sizeof(*user_ids), 0);
+        parsed = fastrg_calloc(BOOL, key_count, sizeof(*parsed), 0);
+        actions = fastrg_calloc(etcd_dns_key_action_t, key_count, sizeof(*actions), 0);
+    }
+    if (user_count > 0)
+        clear = fastrg_calloc(BOOL, user_count, sizeof(*clear), 0);
+    if ((key_count > 0 && (keys == NULL || user_ids == NULL || parsed == NULL || actions == NULL)) ||
+            (user_count > 0 && clear == NULL)) {
+        FastRG_LOG(ERR, fastrg_ccb->fp, NULL, NULL,
+            "Reconcile: DNS sweep of %d key(s) skipped, out of memory", key_count);
+        goto out;
+    }
+
+    for(int i=0; i<key_count; i++) {
+        user_ids[i] = keys[i].user_id;
+        parsed[i] = keys[i].parsed;
+    }
+    etcd_plan_dns_reconcile(user_ids, parsed, key_count, user_count, actions, clear);
+
+    for(int i=0; i<key_count; i++) {
+        if (actions[i] == ETCD_DNS_KEY_KEEP) {
+            FastRG_LOG(INFO, fastrg_ccb->fp, NULL, NULL,
+                "Reconcile: DNS user %s value unreadable, keeping the current records",
+                keys[i].user_id);
+            continue;
+        }
+        if (actions[i] != ETCD_DNS_KEY_SET)
+            continue;
+        if (etcd_apply_dns_set(fastrg_ccb, parse_user_id(keys[i].user_id, user_count),
+                keys[i].records, keys[i].count, keys[i].revision, TRUE) == SUCCESS)
+            applied++;
+    }
+
+    for(int ccb_id=0; ccb_id<user_count; ccb_id++) {
+        if (clear[ccb_id] == FALSE)
+            continue;
+        if (etcd_apply_dns_set(fastrg_ccb, ccb_id, NULL, 0, reconcile_revision, TRUE) == SUCCESS)
+            cleared++;
+    }
+
+    FastRG_LOG(INFO, fastrg_ccb->fp, NULL, NULL,
+        "Reconcile: DNS sweep applied %d key(s), cleared %d", applied, cleared);
+
+out:
+    fastrg_mfree(user_ids);
+    fastrg_mfree(parsed);
+    fastrg_mfree(actions);
+    fastrg_mfree(clear);
+}
+
 BOOL etcd_is_reconcile_hsi_outside_count(const FastRG_t *fastrg_ccb, const etcd_event_t *ev)
 {
     if (fastrg_ccb == NULL || ev == NULL || ev->from_reconcile == FALSE)
@@ -850,7 +931,7 @@ void etcd_event_dispatch(FastRG_t *fastrg_ccb, etcd_event_t *ev)
                 ev->action, ev->revision, fastrg_ccb);
             break;
 
-        case ETCD_EVENT_DNS_SET:
+        case ETCD_EVENT_DNS_SET: {
             int dns_ccb_id = parse_user_id(ev->user_id, fastrg_ccb->user_count);
 
             if (dns_ccb_id < 0) {
@@ -858,23 +939,19 @@ void etcd_event_dispatch(FastRG_t *fastrg_ccb, etcd_event_t *ev)
                     "DNS record set: invalid user %s", ev->user_id);
                 break;
             }
-            S64 dns_last_revision = etcd_get_dns_subscriber_last_revision(fastrg_ccb, dns_ccb_id);
-            /* Live events always apply; a reconcile older than the applied set is stale. */
-            if (ev->from_reconcile == TRUE && ev->revision < dns_last_revision) {
-                FastRG_LOG(INFO, fastrg_ccb->fp, NULL, NULL,
-                    "Reconcile: DNS user %s revision %" PRId64 " is older than the applied "
-                    "%" PRId64 ", skipping stale reconcile", ev->user_id, ev->revision,
-                    dns_last_revision);
-                break;
-            }
-            if (apply_dns_record_set(fastrg_ccb, dns_ccb_id, ev->event_data.dns_set.records,
-                    ev->event_data.dns_set.count) == SUCCESS)
-                etcd_set_dns_subscriber_last_revision(fastrg_ccb, dns_ccb_id, ev->revision);
+            etcd_apply_dns_set(fastrg_ccb, dns_ccb_id, ev->event_data.dns_set.records,
+                ev->event_data.dns_set.count, ev->revision, ev->from_reconcile);
             break;
+        }
 
         case ETCD_EVENT_HSI_SWEEP:
             etcd_reconcile_sweep(fastrg_ccb, ev->event_data.sweep.present_ccb_ids,
                 ev->event_data.sweep.count, ev->event_data.sweep.reconcile_revision);
+            break;
+
+        case ETCD_EVENT_DNS_SWEEP:
+            etcd_reconcile_dns_sweep(fastrg_ccb, ev->event_data.dns_sweep.keys,
+                ev->event_data.dns_sweep.key_count, ev->event_data.dns_sweep.reconcile_revision);
             break;
 
         default:

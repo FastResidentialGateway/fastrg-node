@@ -129,6 +129,43 @@ static void free_revision_fixture(FastRG_t *fastrg_ccb)
     free_sweep_fixture(fastrg_ccb);
 }
 
+/* The revision fixture with user_count of max_user_count subscribers in use. */
+static FastRG_t *make_sized_revision_fixture(U16 user_count, U16 max_user_count)
+{
+    FastRG_t *fastrg_ccb = calloc(1, sizeof(*fastrg_ccb));
+    assert(fastrg_ccb != NULL);
+
+    fastrg_ccb->user_count = user_count;
+    fastrg_ccb->max_user_count = max_user_count;
+    fastrg_ccb->loglvl = (U8)-1;
+    fastrg_ccb->vlan_userid_map = calloc(MAX_VLAN_ID, sizeof(*fastrg_ccb->vlan_userid_map));
+    assert(fastrg_ccb->vlan_userid_map != NULL);
+    assert(pppd_init(fastrg_ccb) == SUCCESS);
+
+    fastrg_ccb->dhcp_ccb = calloc(fastrg_ccb->max_user_count, sizeof(*fastrg_ccb->dhcp_ccb));
+    assert(fastrg_ccb->dhcp_ccb != NULL);
+    for(int i=0; i<fastrg_ccb->max_user_count; i++) {
+        dhcp_ccb_t *dhcp_ccb = calloc(1, sizeof(*dhcp_ccb));
+        assert(dhcp_ccb != NULL);
+        dhcp_ccb->fastrg_ccb = fastrg_ccb;
+        rte_atomic16_init(&dhcp_ccb->dhcp_bool);
+        dhcp_ccb->per_lan_user_pool = calloc(1, sizeof(*dhcp_ccb->per_lan_user_pool));
+        assert(dhcp_ccb->per_lan_user_pool != NULL);
+        dhcp_ccb->per_lan_user_pool[0] = calloc(1, sizeof(*dhcp_ccb->per_lan_user_pool[0]));
+        assert(dhcp_ccb->per_lan_user_pool[0] != NULL);
+        rte_timer_init(&dhcp_ccb->per_lan_user_pool[0]->lan_user_info.timer);
+        dhcp_ccb->per_lan_user_pool_len = 1;
+        fastrg_ccb->dhcp_ccb[i] = dhcp_ccb;
+    }
+
+    fastrg_ccb->hsi_subscriber_last_revision = calloc(fastrg_ccb->max_user_count, sizeof(S64));
+    assert(fastrg_ccb->hsi_subscriber_last_revision != NULL);
+    fastrg_ccb->dns_subscriber_last_revision = calloc(fastrg_ccb->max_user_count, sizeof(S64));
+    assert(fastrg_ccb->dns_subscriber_last_revision != NULL);
+
+    return fastrg_ccb;
+}
+
 /* An HSI update event for one user. */
 static etcd_event_t *make_hsi_event(const char *user_id, BOOL from_reconcile)
 {
@@ -167,6 +204,50 @@ static etcd_event_t *make_dns_set_event(const char *user_id, BOOL from_reconcile
         record->ttl = 60;
         event->event_data.dns_set.records = record;
         event->event_data.dns_set.count = 1;
+    }
+
+    return event;
+}
+
+/* One DNS sweep key; domain NULL: unreadable value, ip NULL: no records. */
+typedef struct {
+    const char *user_id;
+    S64 revision;
+    const char *domain;
+    const char *ip;
+} dns_sweep_key_spec_t;
+
+/* A DNS reconcile sweep carrying the given keys. */
+static etcd_event_t *make_dns_sweep_event(const dns_sweep_key_spec_t *specs, int key_count,
+    S64 reconcile_revision)
+{
+    etcd_event_t *event = calloc(1, sizeof(*event));
+    assert(event != NULL);
+
+    event->kind = ETCD_EVENT_DNS_SWEEP;
+    event->from_reconcile = TRUE;
+    event->event_data.dns_sweep.reconcile_revision = reconcile_revision;
+    if (key_count == 0)
+        return event;
+
+    event->event_data.dns_sweep.keys = calloc(key_count, sizeof(etcd_dns_sweep_key_t));
+    assert(event->event_data.dns_sweep.keys != NULL);
+    event->event_data.dns_sweep.key_count = key_count;
+    for(int i=0; i<key_count; i++) {
+        etcd_dns_sweep_key_t *key = &event->event_data.dns_sweep.keys[i];
+
+        strncpy(key->user_id, specs[i].user_id, sizeof(key->user_id) - 1);
+        key->revision = specs[i].revision;
+        if (specs[i].domain == NULL)
+            continue;
+        key->parsed = TRUE;
+        if (specs[i].ip == NULL) continue;
+        key->records = calloc(1, sizeof(*key->records));
+        assert(key->records != NULL);
+        strncpy(key->records->domain, specs[i].domain, sizeof(key->records->domain) - 1);
+        strncpy(key->records->ip, specs[i].ip, sizeof(key->records->ip) - 1);
+        key->records->ttl = 60;
+        key->count = 1;
     }
 
     return event;
@@ -383,6 +464,163 @@ static void test_etcd_event_dispatch(void)
         "got vlan %d, %d report(s), success=%d, err_code='%s'",
         rte_atomic16_read(&PPPD_GET_CCB(fastrg_ccb, 0)->vlan_id), apply_report_count,
         apply_report_success, apply_report_err_code);
+
+    free_revision_fixture(fastrg_ccb);
+
+    /* DNS sweeps: user 3 has a CCB but is beyond the subscriber count of 2. */
+    fastrg_ccb = make_sized_revision_fixture(2, 4);
+    dns_static_table_t *user1_table = &DHCPD_GET_CCB(fastrg_ccb, 0)->dns_state.static_table;
+    dns_static_table_t *user2_table = &DHCPD_GET_CCB(fastrg_ccb, 1)->dns_state.static_table;
+    dns_static_table_t *user3_table = &DHCPD_GET_CCB(fastrg_ccb, 2)->dns_state.static_table;
+
+    ev = make_dns_set_event("2", FALSE, 50, "b.example", "192.0.2.2");
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+
+    const dns_sweep_key_spec_t first_pass[] = {
+        { "1", 100, "a.example", "192.0.2.1" },
+        { "2", 100, NULL, NULL },
+        { "3", 100, "c.example", "192.0.2.3" },
+        { "x", 100, "x.example", "192.0.2.9" },
+    };
+    ev = make_dns_sweep_event(first_pass, 4, 100);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_lookup(user1_table, "a.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 100,
+        "a DNS sweep applies a readable key and records its revision", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0]);
+    TEST_ASSERT(dns_static_lookup(user2_table, "b.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 50,
+        "a DNS sweep keeps the records of a user whose value is unreadable", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1]);
+    TEST_ASSERT(dns_static_lookup(user3_table, "c.example") == NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[2] == 0,
+        "a DNS sweep skips a key beyond the subscriber count", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[2]);
+    TEST_ASSERT(dns_static_lookup(user1_table, "x.example") == NULL &&
+        dns_static_lookup(user2_table, "x.example") == NULL,
+        "a DNS sweep ignores a key that names no user", "");
+
+    const dns_sweep_key_spec_t second_pass[] = {
+        { "1", 200, "a.example", "192.0.2.1" },
+    };
+    ev = make_dns_sweep_event(second_pass, 1, 200);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_lookup(user1_table, "a.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 200,
+        "a DNS sweep records the newer revision of an unchanged key", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0]);
+    TEST_ASSERT(dns_static_get_count(user2_table) == 0 &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 200,
+        "a DNS sweep clears a user etcd has no key for at the sweep revision", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1]);
+
+    const dns_sweep_key_spec_t stale_pass[] = {
+        { "1", 150, "d.example", "192.0.2.4" },
+    };
+    ev = make_dns_sweep_event(stale_pass, 1, 150);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_lookup(user1_table, "a.example") != NULL &&
+        dns_static_lookup(user1_table, "d.example") == NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 200,
+        "a DNS sweep key older than the applied set is skipped", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0]);
+
+    const dns_sweep_key_spec_t newer_key_pass[] = {
+        { "1", 250, "e.example", "192.0.2.5" },
+    };
+    ev = make_dns_sweep_event(newer_key_pass, 1, 300);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(fastrg_ccb->dns_subscriber_last_revision[0] == 250 &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 300 &&
+        dns_static_lookup(user1_table, "e.example") != NULL,
+        "a DNS sweep records the key revision on a set and the sweep revision on a clear",
+        "got %lld and %lld", (long long)fastrg_ccb->dns_subscriber_last_revision[0],
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1]);
+
+    const dns_sweep_key_spec_t bad_ip_pass[] = {
+        { "1", 400, "f.example", "not-an-ip" },
+    };
+    ev = make_dns_sweep_event(bad_ip_pass, 1, 400);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(fastrg_ccb->dns_subscriber_last_revision[0] == 250 &&
+        dns_static_lookup(user1_table, "e.example") != NULL &&
+        dns_static_lookup(user1_table, "f.example") == NULL,
+        "a DNS sweep key that fails to apply keeps the records and the revision", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0]);
+
+    ev = make_dns_sweep_event(NULL, 0, 500);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_get_count(user1_table) == 0 &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 500 &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 500 &&
+        fastrg_ccb->dns_subscriber_last_revision[2] == 0,
+        "a DNS sweep with no keys clears every user within the count", "got %lld, %lld and %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0],
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1],
+        (long long)fastrg_ccb->dns_subscriber_last_revision[2]);
+
+    const dns_sweep_key_spec_t two_key_pass[] = {
+        { "2", 600, "g.example", "192.0.2.6" },
+        { "1", 610, "h.example", "192.0.2.7" },
+    };
+    ev = make_dns_sweep_event(two_key_pass, 2, 650);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_lookup(user2_table, "g.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 600 &&
+        dns_static_lookup(user1_table, "h.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 610,
+        "a DNS sweep applies every readable key to the user its id names", "got %lld and %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0],
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1]);
+
+    const dns_sweep_key_spec_t first_key_fails_pass[] = {
+        { "1", 700, "i.example", "not-an-ip" },
+        { "2", 710, "j.example", "192.0.2.8" },
+    };
+    ev = make_dns_sweep_event(first_key_fails_pass, 2, 750);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(fastrg_ccb->dns_subscriber_last_revision[0] == 610 &&
+        dns_static_lookup(user1_table, "h.example") != NULL &&
+        dns_static_lookup(user2_table, "j.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 710,
+        "a DNS sweep key that fails to apply does not stop the keys after it", "got %lld and %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0],
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1]);
+
+    const dns_sweep_key_spec_t empty_records_pass[] = {
+        { "1", 800, "", NULL },
+        { "2", 810, "k.example", "192.0.2.9" },
+    };
+    ev = make_dns_sweep_event(empty_records_pass, 2, 850);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_get_count(user1_table) == 0 &&
+        fastrg_ccb->dns_subscriber_last_revision[0] == 800,
+        "a DNS sweep key with an empty record list clears the user at the key revision", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[0]);
+
+    ev = make_dns_set_event("2", FALSE, 900, "l.example", "192.0.2.10");
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    const dns_sweep_key_spec_t older_sweep_pass[] = {
+        { "1", 880, "m.example", "192.0.2.11" },
+    };
+    ev = make_dns_sweep_event(older_sweep_pass, 1, 880);
+    etcd_event_dispatch(fastrg_ccb, ev);
+    etcd_event_free(ev);
+    TEST_ASSERT(dns_static_lookup(user2_table, "l.example") != NULL &&
+        fastrg_ccb->dns_subscriber_last_revision[1] == 900,
+        "a DNS sweep older than a live set does not clear that user", "got %lld",
+        (long long)fastrg_ccb->dns_subscriber_last_revision[1]);
 
     free_revision_fixture(fastrg_ccb);
 }
