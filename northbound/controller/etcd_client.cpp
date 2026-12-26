@@ -655,14 +655,14 @@ public:
     // empty list is what tells the control loop to clear the user's records,
     // so it is enqueued like any other set.
     bool enqueue_dns_set(const std::string& node_id, const std::string& user_id,
-        const std::vector<dns_record_config_t>& records, int64_t revision, BOOL from_reconcile) {
+        const std::vector<dns_record_config_t>& records, int64_t revision) {
         etcd_event_t *ev = fastrg_alloc_etcd_event(ETCD_EVENT_DNS_SET);
 
         if (!ev)
             return false;
         ev->action = HSI_ACTION_UPDATE;
         ev->revision = revision;
-        ev->from_reconcile = from_reconcile;
+        ev->from_reconcile = FALSE;
         std::strncpy(ev->node_id, node_id.c_str(), sizeof(ev->node_id) - 1);
         std::strncpy(ev->user_id, user_id.c_str(), sizeof(ev->user_id) - 1);
         if (!records.empty()) {
@@ -786,80 +786,78 @@ public:
                 }
             }
 
-            // Step 3c: DNS static records — one set event per subscriber, so a
-            // user whose key is gone (or never existed) is cleared too; a user
-            // whose value cannot be read keeps its records.
+            // Step 3c: hand the control loop every DNS key etcd holds as one sweep.
             // Key format: configs/{nodeId}/dns/{userId}  value: JSON array of records
             {
                 std::string dns_base_prefix = "configs/" + node_uuid_ + "/dns/";
                 auto dns_response = client_->ls(dns_base_prefix).get();
                 if (dns_response.error_code() == 0) {
-                    // One read: the control loop may change user_count mid-pass.
+                    // Picks the keys to mirror only; the control loop applies its own count.
                     const int uc = fastrg_ccb->user_count;
                     struct DnsKey {
-                        std::string key;
                         std::string user_id;
-                        std::string value;
+                        BOOL parsed;
                         int64_t revision;
                         std::vector<dns_record_config_t> records;
                     };
                     std::vector<DnsKey> dns_keys;
-                    std::vector<BOOL> parsed;
-                    int dns_total = 0;
 
                     for (size_t i = 0; i < dns_response.keys().size(); ++i) {
                         DnsKey k;
                         std::string dns_node_id;
-                        k.key = dns_response.key(i);
-                        if (!extract_ids_from_dns_key(k.key, &dns_node_id, &k.user_id))
+                        if (!extract_ids_from_dns_key(dns_response.key(i), &dns_node_id, &k.user_id))
                             continue;
-                        k.value = dns_response.value(i).as_string();
+                        std::string value = dns_response.value(i).as_string();
                         k.revision = dns_response.value(i).modified_index();
-                        BOOL ok = FALSE;
                         try {
-                            ok = parse_dns_records(k.value, &k.records) ? TRUE : FALSE;
+                            k.parsed = parse_dns_records(value, &k.records) ? TRUE : FALSE;
                         } catch (const std::exception&) {
-                            ok = FALSE;
+                            k.parsed = FALSE;
                         }
+                        if (parse_user_id(k.user_id.c_str(), uc) >= 0)
+                            config_snapshot_watch_update(SNAPSHOT_KIND_DNS, k.user_id.c_str(),
+                                value.c_str());
                         dns_keys.push_back(std::move(k));
-                        parsed.push_back(ok);
                     }
 
-                    std::vector<const char *> user_ids;
-                    for (const DnsKey& k : dns_keys)
-                        user_ids.push_back(k.user_id.c_str());
-                    std::vector<etcd_dns_key_action_t> actions(dns_keys.size(), ETCD_DNS_KEY_SKIP);
-                    std::vector<BOOL> clear((size_t)uc, FALSE);
-                    etcd_plan_dns_reconcile(user_ids.data(), parsed.data(), (int)dns_keys.size(),
-                        uc, actions.data(), clear.data());
-
-                    for (size_t i = 0; i < dns_keys.size(); ++i) {
-                        const DnsKey& k = dns_keys[i];
-                        if (actions[i] == ETCD_DNS_KEY_SKIP)
-                            continue;
-                        config_snapshot_watch_update(SNAPSHOT_KIND_DNS,
-                            k.user_id.c_str(), k.value.c_str());
-                        if (actions[i] == ETCD_DNS_KEY_KEEP) {
-                            FastRG_LOG(WARN, fastrg_ccb->fp, NULL, NULL,
-                                "Sync: unreadable DNS records for key %s, keeping the current records",
-                                k.key.c_str());
-                            continue;
+                    etcd_event_t *sweep = fastrg_alloc_etcd_event(ETCD_EVENT_DNS_SWEEP);
+                    if (sweep && !dns_keys.empty()) {
+                        etcd_dns_sweep_key_t *keys =
+                            (etcd_dns_sweep_key_t *)calloc(dns_keys.size(), sizeof(*keys));
+                        bool oom = (keys == nullptr);
+                        if (!oom) {
+                            sweep->event_data.dns_sweep.keys = keys;
+                            sweep->event_data.dns_sweep.key_count = (int)dns_keys.size();
                         }
-                        if (enqueue_dns_set(node_uuid_, k.user_id, k.records, k.revision, TRUE))
-                            dns_total++;
+                        for (size_t i = 0; !oom && i < dns_keys.size(); ++i) {
+                            const DnsKey& k = dns_keys[i];
+                            std::strncpy(keys[i].user_id, k.user_id.c_str(), sizeof(keys[i].user_id) - 1);
+                            keys[i].parsed = k.parsed;
+                            keys[i].revision = k.revision;
+                            if (k.parsed == FALSE || k.records.empty())
+                                continue;
+                            size_t bytes = sizeof(dns_record_config_t) * k.records.size();
+                            keys[i].records = (dns_record_config_t *)malloc(bytes);
+                            if (!keys[i].records) {
+                                oom = true;
+                                break;
+                            }
+                            std::memcpy(keys[i].records, k.records.data(), bytes);
+                            keys[i].count = (int)k.records.size();
+                        }
+                        if (oom) {
+                            etcd_event_free(sweep);
+                            sweep = nullptr;
+                        }
                     }
-
-                    // Whatever etcd had no key for is cleared by an empty set.
-                    const std::vector<dns_record_config_t> empty_set;
-                    for (int ccb_id = 0; ccb_id < uc; ++ccb_id) {
-                        if (clear[(size_t)ccb_id] == FALSE)
-                            continue;
-                        if (enqueue_dns_set(node_uuid_, std::to_string(ccb_id + 1), empty_set,
-                                dns_response.index(), TRUE))
-                            dns_total++;
+                    if (sweep) {
+                        sweep->from_reconcile = TRUE;
+                        sweep->event_data.dns_sweep.reconcile_revision = dns_response.index();
+                        if (enqueue_etcd_event(sweep))
+                            FastRG_LOG(INFO, fastrg_ccb->fp, NULL, NULL,
+                                "Sync: enqueued DNS sweep with %d key(s) for reconcile",
+                                (int)dns_keys.size());
                     }
-                    FastRG_LOG(INFO, fastrg_ccb->fp, NULL, NULL,
-                        "Sync: enqueued %d DNS record set(s) for reconcile", dns_total);
                 }
             }
 
@@ -1846,7 +1844,7 @@ private:
                 return ERROR;
         }
 
-        enqueue_dns_set(node_id, user_id, records, revision, FALSE);
+        enqueue_dns_set(node_id, user_id, records, revision);
         return SUCCESS;
     }
 
